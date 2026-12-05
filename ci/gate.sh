@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# The temperwork judge gate for any CI that runs bash: run a pipeline on a holdout, judge its
+# output, and fail unless the judge run's gate passes (https://temperwork.com/docs/judge-in-ci).
+#
+#   TW_KEY=tw_... PIPELINE=pl-... JUDGE=pl-... RUN=$CI_PIPELINE_ID ./gate.sh
+#
+# Optional: INPUT (default holdout), MIN_SCORE (0.7), MAX_DROP (0.05), TW_URL.
+# Needs curl and jq. Safe to re-run with the same RUN: nothing is started twice.
+set -euo pipefail
+API=${TW_URL:-https://temperwork.com}/v1
+INPUT=${INPUT:-holdout}
+OUT=$INPUT-$RUN       # the pipeline run's output dataset
+TMP=$(mktemp -d)
+
+# call METHOD PATH [BODY] [IDEMPOTENCY-KEY]: prints the answer's JSON. A 429, a 503 or a dropped
+# connection is tried again, after the Retry-After it asked for (a start too: its Idempotency-Key
+# means a retry never starts a second run), and so is the gate's 409 while the judgement is read
+# back. Anything else stops the build with the API's message.
+call() {
+  local method=$1 path=$2 body=${3:-} key=${4:-} n code wait
+  local args=(-s -o "$TMP/body" -D "$TMP/head" -w '%{http_code}' -X "$method" -H "Authorization: Bearer $TW_KEY")
+  if [ -n "$body" ]; then args+=(-H 'Content-Type: application/json' -d "$body"); fi
+  if [ -n "$key" ]; then args+=(-H "Idempotency-Key: $key"); fi
+  for n in 1 2 3 4 5 6; do
+    code=$(curl "${args[@]}" "$API$path") || code=000
+    case $code in
+      2??) cat "$TMP/body"; return 0 ;;
+      000|429|503) ;;
+      409) [[ $path == */gate* ]] || break ;;
+      *) break ;;
+    esac
+    wait=$(grep -i '^retry-after:' "$TMP/head" 2>/dev/null | tr -dc '0-9' || true)
+    sleep "${wait:-$((n * 5))}"
+  done
+  echo "$method $path: $code $(jq -r '.error.message // empty' "$TMP/body" 2>/dev/null || true)" >&2
+  return 1
+}
+
+# wait_for ID: until the run has finished (each call waits up to 25 seconds); fails unless it
+# succeeded, or after an hour
+wait_for() {
+  local deadline=$(( $(date +%s) + 3600 )) status
+  while :; do
+    status=$(call GET "/executions/$1?wait=25" | jq -r .status)
+    case $status in
+      succeeded) return 0 ;;
+      failed|stopped|interrupted|partial) echo "run $1 ended $status" >&2; return 1 ;;
+    esac
+    if [ "$(date +%s)" -ge "$deadline" ]; then echo "run $1 is still $status after an hour" >&2; return 1; fi
+  done
+}
+
+# 1. run the pipeline on the holdout
+EX=$(call POST /executions "$(jq -nc --arg p "$PIPELINE" --arg i "$INPUT" --arg o "$OUT" \
+  '{pipeline_id: $p, data: {input: $i, output: $o}}')" "run-$RUN" | jq -r .execution_id)
+wait_for "$EX"
+
+# 2. judge what it made
+JX=$(call POST /executions "$(jq -nc --arg j "$JUDGE" --arg o "$OUT" \
+  '{type: "judge", pipeline_id: $j, data: {input: $o}}')" "judge-$RUN" | jq -r .execution_id)
+wait_for "$JX"
+
+# 3. the gate of this judge run: fail the build unless it passed
+call GET "/executions/$JX/gate?min_score=${MIN_SCORE:-0.7}&max_drop=${MAX_DROP:-0.05}" > "$TMP/gate.json"
+if jq -e .passed "$TMP/gate.json" > /dev/null; then
+  echo "passed: score $(jq -r .score "$TMP/gate.json")"
+else
+  jq -r '.reasons[]' "$TMP/gate.json" >&2
+  exit 1
+fi

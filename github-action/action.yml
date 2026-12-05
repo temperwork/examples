@@ -1,0 +1,78 @@
+name: temperwork judge gate
+description: Run a temperwork judge on datasets, or on what a pipeline makes, and fail on a low score or a regression.
+author: temperwork
+branding:
+  icon: check-circle
+  color: gray-dark
+
+inputs:
+  api-key:
+    description: A temperwork API key with the write scope (Account page, API keys). Keep it in a secret.
+    required: true
+  url:
+    description: The studio.
+    default: https://temperwork.com
+  judge:
+    description: The judge's id (pl-...).
+    required: true
+  datasets:
+    description: Datasets to judge, one per line or comma-separated. Or leave empty and give pipeline and input.
+    default: ''
+  pipeline:
+    description: A pipeline to run first, on input; its outputs are judged.
+    default: ''
+  document:
+    description: A pipeline document (JSON, as exported) in the repository, saved as the pipeline's next version before it runs, unless its settings are the latest version's.
+    default: ''
+  input:
+    description: The dataset the pipeline runs on.
+    default: ''
+  reference:
+    description: A reference dataset, for judges whose steps take one.
+    default: ''
+  min-score:
+    description: Fail below this score (0 to 1).
+    default: ''
+  max-drop:
+    description: Fail when the score fell more than this from the baseline's (0 to 1).
+    default: '0.05'
+  baseline:
+    description: The dataset to compare with (default what the same pipeline made at its latest earlier version).
+    default: ''
+  timeout-minutes:
+    description: How long to wait for each run.
+    default: '60'
+
+outputs:
+  passed:
+    description: true when every dataset passed.
+    value: ${{ steps.gate.outputs.passed }}
+  score:
+    description: The (last) dataset's score.
+    value: ${{ steps.gate.outputs.score }}
+  baseline-score:
+    description: Its baseline's score, if any.
+    value: ${{ steps.gate.outputs.baseline-score }}
+  drop:
+    description: How far the score fell from the baseline's.
+    value: ${{ steps.gate.outputs.drop }}
+
+runs:
+  using: composite
+  steps:
+    - id: gate
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/gate.py"
+      env:
+        TEMPERWORK_API_KEY: ${{ inputs.api-key }}
+        TEMPERWORK_URL: ${{ inputs.url }}
+        INPUT_JUDGE: ${{ inputs.judge }}
+        INPUT_DATASETS: ${{ inputs.datasets }}
+        INPUT_PIPELINE: ${{ inputs.pipeline }}
+        INPUT_DOCUMENT: ${{ inputs.document }}
+        INPUT_INPUT: ${{ inputs.input }}
+        INPUT_REFERENCE: ${{ inputs.reference }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_MAX_DROP: ${{ inputs.max-drop }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
