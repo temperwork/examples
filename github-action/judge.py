@@ -151,8 +151,8 @@ def summary(results, errors):
     lines = ['### temperwork judge', '', '| Dataset | Score | Steps | Files | Lowest files |', '|---|---|---|---|---|']
     for r in results:
         steps = ', '.join(f'{s.get("name")} {fmt(s.get("score"))}' for s in r.get('steps') or [])
-        judge = ((r.get('links') or {}).get('judge') or {}).get('app')
-        name = f'[{r["dataset"]}]({judge})' if judge else r['dataset']
+        run = ((r.get('links') or {}).get('run') or {}).get('app')
+        name = f'[{r["dataset"]}]({run})' if run else r['dataset']
         low = sorted(r.get('files') or [], key=lambda f: (f['score'], f['file']))[:3]
         lowest = ', '.join(f'{f["file"]} {fmt(f["score"])}' for f in low)
         lines.append(f'| {name} | {fmt(r.get("score"))} | {steps} | {fmt(r.get("files_count"))} | {lowest} |')
@@ -182,7 +182,7 @@ def main(env=None, api=None):
         if not datasets:
             raise Failed('datasets: what to judge (or pipeline and input)')
         for d in datasets:
-            r = scores(api, judge(api, a, d, tag))
+            r = {'dataset': d, **scores(api, judge(api, a, d, tag))}   # the scores name only the run
             results.append(r)
             log(f'{d}: score {fmt(r.get("score"))} over {r.get("files_count")} files')
     except Failed as e:
