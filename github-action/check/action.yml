@@ -1,0 +1,43 @@
+name: temperwork check
+description: Pass, fail or flag on the scores a temperwork judge step read, by overall score and by each file's score.
+author: temperwork
+branding:
+  icon: check-circle
+  color: gray-dark
+
+inputs:
+  scores:
+    description: The judge step's scores-file output (steps.<id>.outputs.scores-file).
+    required: true
+  min-score:
+    description: Fail when a dataset's overall score is below this (0 to 1).
+    default: ''
+  min-file-score:
+    description: Fail when any file's score is below this (0 to 1).
+    default: ''
+  flag-file-score:
+    description: Flag each file whose score is below this (0 to 1), as a warning; the job doesn't fail for it.
+    default: ''
+
+outputs:
+  passed:
+    description: true when nothing failed.
+    value: ${{ steps.check.outputs.passed }}
+  failed:
+    description: How many failures (datasets under min-score, files under min-file-score).
+    value: ${{ steps.check.outputs.failed }}
+  flagged:
+    description: How many files were flagged.
+    value: ${{ steps.check.outputs.flagged }}
+
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/check.py"
+      env:
+        INPUT_SCORES: ${{ inputs.scores }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_MIN_FILE_SCORE: ${{ inputs.min-file-score }}
+        INPUT_FLAG_FILE_SCORE: ${{ inputs.flag-file-score }}

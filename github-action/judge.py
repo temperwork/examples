@@ -1,11 +1,12 @@
-"""The temperwork judge gate, the GitHub Action's one step (action.yml).
+"""The temperwork judge: the GitHub Action's run step (action.yml).
 
 Runs a pipeline if asked (its document saved as the next version first), runs
 the judge on its outputs or on the datasets given, waits for each run, then
-asks GET /v1/executions/{judge run}/gate whether the judgement that run made
-passes: a minimum score, and no fall from what the pipeline made at its
-previous version. Every answer is about the runs this job started. Writes the
-job summary and outputs; exits 1 on a failed gate or run.
+reads GET /v1/executions/{judge run}/scores: the overall score and every
+file's score of the judgement that run made. It writes them to a JSON file
+(the output scores-file) and the job summary, and decides nothing about
+them: the check step (check/action.yml) passes, fails or flags on them. It
+fails the job only when a run fails or nothing could be judged.
 
 Inputs come as INPUT_* environment variables (action.yml), the key as
 TEMPERWORK_API_KEY. The standard library only: every GitHub runner has Python 3.
@@ -29,7 +30,7 @@ class Failed(Exception):
 
 
 class Api:
-    """The few /v1 calls the gate makes."""
+    """The few /v1 calls the judge step makes."""
 
     def __init__(self, key, url):
         self.key, self.url = key, url.rstrip('/')
@@ -74,8 +75,7 @@ def inputs(env):
 
     return {'judge': get('JUDGE'), 'datasets': [d for d in re.split(r'[\s,]+', get('DATASETS')) if d],
             'pipeline': get('PIPELINE'), 'document': get('DOCUMENT'), 'input': get('INPUT'),
-            'reference': get('REFERENCE'), 'min_score': get('MIN_SCORE'), 'max_drop': get('MAX_DROP', '0.05'),
-            'baseline': get('BASELINE'), 'timeout': int(float(get('TIMEOUT_MINUTES', '60')) * 60)}
+            'reference': get('REFERENCE'), 'timeout': int(float(get('TIMEOUT_MINUTES', '60')) * 60)}
 
 
 def run_tag(env):
@@ -125,17 +125,22 @@ def judge(api, a, dataset, tag):
     return finished(api, rec, f'judge run on {dataset}', a['timeout'])['execution_id']
 
 
-def check(api, a, eid, tries=5):
-    """The gate's answer for this judge run (409 while its judgement is still being read back: asked again)."""
-    q = {k: v for k, v in (('min_score', a['min_score']), ('max_drop', a['max_drop']), ('baseline', a['baseline'])) if v}
-    path = f'/v1/executions/{urllib.parse.quote(eid)}/gate' + (f'?{urllib.parse.urlencode(q)}' if q else '')
+def scores(api, eid, tries=5):
+    """The scores of this judge run's judgement, every page of its files (409 while it is still being read
+    back: asked again)."""
+    path = f'/v1/executions/{urllib.parse.quote(eid)}/scores?limit=200'
     for n in range(tries):
         try:
-            return api.call('GET', path)
+            got = api.call('GET', path)
+            break
         except Failed as e:
             if ': 409 ' not in str(e) or n == tries - 1:
                 raise
             time.sleep(3)
+    while got.get('next_cursor'):
+        more = api.call('GET', f'{path}&cursor={urllib.parse.quote(got["next_cursor"])}')
+        got = {**got, 'files': got['files'] + more['files'], 'next_cursor': more.get('next_cursor')}
+    return got
 
 
 def fmt(x):
@@ -143,11 +148,14 @@ def fmt(x):
 
 
 def summary(results, errors):
-    lines = ['### temperwork judge gate', '', '| Dataset | Score | Baseline | Drop | Result |', '|---|---|---|---|---|']
+    lines = ['### temperwork judge', '', '| Dataset | Score | Steps | Files | Lowest files |', '|---|---|---|---|---|']
     for r in results:
-        base = r.get('baseline') or {}
-        lines.append(f'| {r["dataset"]} | {fmt(r.get("score"))} | {base.get("dataset", "none")} {fmt(base.get("score"))} '
-                     f'| {fmt(r.get("drop"))} | {"passed" if r["passed"] else "failed: " + "; ".join(r["reasons"])} |')
+        steps = ', '.join(f'{s.get("name")} {fmt(s.get("score"))}' for s in r.get('steps') or [])
+        judge = ((r.get('links') or {}).get('judge') or {}).get('app')
+        name = f'[{r["dataset"]}]({judge})' if judge else r['dataset']
+        low = sorted(r.get('files') or [], key=lambda f: (f['score'], f['file']))[:3]
+        lowest = ', '.join(f'{f["file"]} {fmt(f["score"])}' for f in low)
+        lines.append(f'| {name} | {fmt(r.get("score"))} | {steps} | {fmt(r.get("files_count"))} | {lowest} |')
     return '\n'.join(lines + [f'- {e}' for e in errors]) + '\n'
 
 
@@ -174,21 +182,19 @@ def main(env=None, api=None):
         if not datasets:
             raise Failed('datasets: what to judge (or pipeline and input)')
         for d in datasets:
-            r = check(api, a, judge(api, a, d, tag))
+            r = scores(api, judge(api, a, d, tag))
             results.append(r)
-            log(f'{d}: score {fmt(r.get("score"))}, ' + ('passed' if r['passed'] else 'failed: ' + '; '.join(r['reasons'])))
+            log(f'{d}: score {fmt(r.get("score"))} over {r.get("files_count")} files')
     except Failed as e:
         errors.append(str(e))
         log(f'::error::{e}')
-    passed = not errors and bool(results) and all(r['passed'] for r in results)
+    path = os.path.join(env.get('RUNNER_TEMP') or '.', f'temperwork-scores-{tag}.json')
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump({'datasets': results, 'errors': errors}, f, indent=1)
     last = results[-1] if results else {}
-    write(env, 'GITHUB_OUTPUT', f'passed={str(passed).lower()}\nscore={fmt(last.get("score"))}\n'
-                                f'baseline-score={fmt((last.get("baseline") or {}).get("score"))}\ndrop={fmt(last.get("drop"))}\n')
+    write(env, 'GITHUB_OUTPUT', f'scores-file={path}\nscore={fmt(last.get("score"))}\n')
     write(env, 'GITHUB_STEP_SUMMARY', summary(results, errors))
-    for r in results:
-        if not r['passed']:
-            log(f'::error title=temperwork judge gate::{r["dataset"]}: ' + '; '.join(r['reasons']))
-    return 0 if passed else 1
+    return 0 if results and not errors else 1
 
 
 if __name__ == '__main__':

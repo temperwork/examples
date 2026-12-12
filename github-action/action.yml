@@ -1,5 +1,5 @@
-name: temperwork judge gate
-description: Run a temperwork judge on datasets, or on what a pipeline makes, and fail on a low score or a regression.
+name: temperwork judge
+description: Run a temperwork judge on datasets, or on what a pipeline makes, and read its scores; the check step (check/) passes, fails or flags on them.
 author: temperwork
 branding:
   icon: check-circle
@@ -30,39 +30,24 @@ inputs:
   reference:
     description: A reference dataset, for judges whose steps take one.
     default: ''
-  min-score:
-    description: Fail below this score (0 to 1).
-    default: ''
-  max-drop:
-    description: Fail when the score fell more than this from the baseline's (0 to 1).
-    default: '0.05'
-  baseline:
-    description: The dataset to compare with (default what the same pipeline made at its latest earlier version).
-    default: ''
   timeout-minutes:
     description: How long to wait for each run.
     default: '60'
 
 outputs:
-  passed:
-    description: true when every dataset passed.
-    value: ${{ steps.gate.outputs.passed }}
+  scores-file:
+    description: A JSON file with each dataset's overall score and every file's score, for the check step.
+    value: ${{ steps.judge.outputs.scores-file }}
   score:
-    description: The (last) dataset's score.
-    value: ${{ steps.gate.outputs.score }}
-  baseline-score:
-    description: Its baseline's score, if any.
-    value: ${{ steps.gate.outputs.baseline-score }}
-  drop:
-    description: How far the score fell from the baseline's.
-    value: ${{ steps.gate.outputs.drop }}
+    description: The (last) dataset's overall score.
+    value: ${{ steps.judge.outputs.score }}
 
 runs:
   using: composite
   steps:
-    - id: gate
+    - id: judge
       shell: bash
-      run: python3 "$GITHUB_ACTION_PATH/gate.py"
+      run: python3 "$GITHUB_ACTION_PATH/judge.py"
       env:
         TEMPERWORK_API_KEY: ${{ inputs.api-key }}
         TEMPERWORK_URL: ${{ inputs.url }}
@@ -72,7 +57,4 @@ runs:
         INPUT_DOCUMENT: ${{ inputs.document }}
         INPUT_INPUT: ${{ inputs.input }}
         INPUT_REFERENCE: ${{ inputs.reference }}
-        INPUT_MIN_SCORE: ${{ inputs.min-score }}
-        INPUT_MAX_DROP: ${{ inputs.max-drop }}
-        INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
