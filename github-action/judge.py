@@ -3,9 +3,19 @@
 Runs a pipeline if asked (its document saved as the next version first), runs
 the judge on its outputs or on the datasets given, waits for each run, then
 reads GET /v1/executions/{judge run}/scores: the overall score and every
-file's score of the judgement that run made. It writes them to a JSON file
-(the output scores-file) and the job summary, and decides nothing about
-them: the check step (check/action.yml) passes, fails or flags on them. It
+file's score of the judgement that run made, and the judge's reasons for the
+lowest files.
+
+With a baseline (the pipeline's version in use, a version, or a judge run), it
+also finds that version's latest judged run on the same input (or runs it,
+with baseline-missing: run) and compares file by file: the change in the
+overall score and each judge step's, the mean change a file with a 95% range
+(a paired bootstrap over files, as the studio's Compare does), and the files
+that dropped most.
+
+It writes all of it to a JSON file (the output scores-file), the job summary
+and, on a pull request, one comment it edits on every push. It decides
+nothing: the check step (check/action.yml) passes, fails or flags on them. It
 fails the job only when a run fails or nothing could be judged.
 
 Inputs come as INPUT_* environment variables (action.yml), the key as
@@ -15,12 +25,16 @@ Any other CI makes the same calls (the Judge in CI guide shows them with curl).
 
 import json
 import os
+import random
 import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tw_report  # noqa: E402
 
 DONE = ('succeeded', 'failed', 'stopped', 'interrupted', 'partial')
 
@@ -73,9 +87,19 @@ def inputs(env):
     def get(name, default=''):
         return (env.get('INPUT_' + name) or default).strip()
 
+    missing = get('BASELINE_MISSING', 'skip').lower()
+    if missing not in ('skip', 'run'):
+        raise Failed(f'baseline-missing: skip or run, not {missing!r}')
+    try:
+        show = max(0, min(int(get('DETAILS', '5')), 50))
+    except ValueError:
+        raise Failed('details: a whole number of files') from None
     return {'judge': get('JUDGE'), 'datasets': [d for d in re.split(r'[\s,]+', get('DATASETS')) if d],
             'pipeline': get('PIPELINE'), 'document': get('DOCUMENT'), 'input': get('INPUT'),
-            'reference': get('REFERENCE'), 'timeout': int(float(get('TIMEOUT_MINUTES', '60')) * 60)}
+            'reference': get('REFERENCE'), 'timeout': int(float(get('TIMEOUT_MINUTES', '60')) * 60),
+            'baseline': get('BASELINE'), 'baseline_missing': missing,
+            'set_in_use': tw_report.env_flag(env, 'SET_IN_USE', 'false'),
+            'comment': tw_report.env_flag(env, 'COMMENT', 'true'), 'token': get('GITHUB_TOKEN'), 'details': show}
 
 
 def run_tag(env):
@@ -87,6 +111,10 @@ def run_tag(env):
 
 def log(msg):
     print(msg, flush=True)
+
+
+def q(path, **params):
+    return f'{path}?{urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})}'
 
 
 def save_document(api, pid, path):
@@ -110,19 +138,24 @@ def finished(api, rec, what, timeout):
     return done
 
 
-def run_pipeline(api, a, tag):
-    body = {'pipeline_id': a['pipeline'], 'data': {'input': a['input'], 'output': f'{a["input"]}-{tag}'[:120]}}
-    if a['document']:
+def run_pipeline(api, a, tag, version=None, suffix='', key='run'):
+    """-> the finished run: its execution_id, version and outputs."""
+    body = {'pipeline_id': a['pipeline'], 'data': {'input': a['input'], 'output': f'{a["input"]}-{tag}{suffix}'[:120]}}
+    if version is not None:
+        body['version'] = version
+    elif a['document']:
         body['version'] = save_document(api, a['pipeline'], a['document'])
-    rec = api.call('POST', '/v1/executions', body, idempotency_key=f'{tag}-run')
-    return list(finished(api, rec, f'pipeline run on {a["input"]}', a['timeout']).get('outputs') or [])
+    rec = api.call('POST', '/v1/executions', body, idempotency_key=f'{tag}-{key}')
+    done = finished(api, rec, f'pipeline run on {a["input"]}', a['timeout'])
+    return {**done, 'version': done.get('version', body.get('version')), 'outputs': list(done.get('outputs') or [])}
 
 
 def judge(api, a, dataset, tag):
+    """-> the finished judge run."""
     data = {'input': dataset, **({'reference': a['reference']} if a['reference'] else {})}
     rec = api.call('POST', '/v1/executions', {'type': 'judge', 'pipeline_id': a['judge'], 'data': data},
                    idempotency_key=f'{tag}-judge-{dataset}')
-    return finished(api, rec, f'judge run on {dataset}', a['timeout'])['execution_id']
+    return finished(api, rec, f'judge run on {dataset}', a['timeout'])
 
 
 def scores(api, eid, tries=5):
@@ -143,20 +176,138 @@ def scores(api, eid, tries=5):
     return got
 
 
+def reasons(api, eid, names):
+    """The judge's reason for each of these files of its run: {file: reason}. Nothing on a failure: reasons
+    only explain, so missing ones never fail the job."""
+    if not names:
+        return {}
+    try:
+        got = api.call('POST', f'/v1/executions/{urllib.parse.quote(eid)}/scores/details',
+                       {'files': sorted(names), 'limit': min(200, len(names))})
+    except Failed as e:
+        log(f'::warning title=temperwork judge::no reasons for {eid}: {e}')
+        return {}
+    return {f['file']: f.get('reason') or '' for f in got.get('files') or []}
+
+
+# --- the baseline ---
+
+def judge_of(api, eid):
+    """The judge's id, name and version a run used, from the run's context (None for what it can't say)."""
+    try:
+        j = api.call('GET', f'/v1/executions/{urllib.parse.quote(eid)}/context').get('judge') or {}
+    except Failed:
+        return {}
+    return {'id': j.get('id'), 'name': j.get('name'), 'version': j.get('version')}
+
+
+def baseline_version(api, a):
+    """-> (version, label) the baseline names. Read before this run's document is saved: a pipeline with no
+    version picked runs its latest, which that save would make this run's own."""
+    b = a['baseline']
+    if b == 'in-use':
+        rec = api.call('GET', f'/v1/pipelines/{a["pipeline"]}')
+        v = rec.get('version') or rec.get('latest_version')
+        return v, f'v{v} (in use)'
+    if re.fullmatch(r'v?\d+', b):
+        return int(b.lstrip('v')), f'v{int(b.lstrip("v"))}'
+    raise Failed(f'baseline: in-use, a version (v3) or a judge run id (ex-...), not {b!r}')
+
+
+def judged_runs(api, a, version, exclude, n, judge_version):
+    """The newest succeeded run of this version on the same input whose every output this judge's version
+    has judged: -> (that run, [its judge run per output]). Else the newest judged by any version of the judge,
+    else (the newest run with as many outputs, None), else (None, None)."""
+    got = api.call('GET', q('/v1/executions', pipeline_id=a['pipeline'], version=version, dataset=a['input'],
+                            type='inference', limit=20)).get('executions') or []
+    fallback, older = None, None
+    for w in got:
+        if w['execution_id'] in exclude or w.get('parent_id') or w.get('status') != 'succeeded':
+            continue
+        outs = api.call('GET', f'/v1/executions/{urllib.parse.quote(w["execution_id"])}').get('outputs') or []
+        if len(outs) != n:
+            continue
+        fallback = fallback or {**w, 'outputs': outs}
+        same, any_ = [], []
+        for o in outs:
+            js = [x for x in api.call('GET', q('/v1/executions', pipeline_id=a['judge'], type='judge', dataset=o,
+                                               limit=20)).get('executions') or []
+                  if x.get('status') == 'succeeded' and x['execution_id'] not in exclude]
+            mine = [x for x in js if judge_version is None or x.get('version') == judge_version]
+            same.append(mine[0]['execution_id'] if mine else None)
+            any_.append(js[0]['execution_id'] if js else None)
+        if all(same):
+            return {**w, 'outputs': outs}, same
+        if all(any_) and older is None:
+            older = ({**w, 'outputs': outs}, any_)
+    if older:
+        return older
+    return fallback, None
+
+
+def find_baseline(api, a, tag, run, judged, named):
+    """named: (version, label) from baseline_version, or None for a judge run id.
+    -> (label, [baseline judge run id per dataset judged], notes); ids None when there is none."""
+    n, notes = len(judged), []
+    if named is None:
+        return f'run {a["baseline"]}', [a['baseline']] * n, notes
+    version, label = named
+    if version == run.get('version'):
+        notes.append(f'This run has the same settings as {label}: the baseline is an earlier run of them.')
+    exclude = {run['execution_id'], *(j['execution_id'] for j in judged)}
+    jv = judged[0].get('version') if judged else None
+    base, ids = judged_runs(api, a, version, exclude, n, jv)
+    stale = bool(ids) and jv is not None and any(
+        api.call('GET', f'/v1/executions/{urllib.parse.quote(i)}').get('version') != jv for i in ids)
+    run_missing = a['baseline_missing'] == 'run'
+    if ids and not stale:
+        return label, ids, notes
+    if ids and not run_missing:
+        notes.append(f'{label} was judged by another version of the judge: scores may differ for that alone.')
+        return label, ids, notes
+    if not run_missing:
+        notes.append(f'No judged run of {label} on {a["input"]} yet: baseline-missing: run makes one.')
+        return label, None, notes
+    if base is None:
+        log(f'baseline: running {label} on {a["input"]}')
+        base = run_pipeline(api, a, tag, version=version, suffix='-base', key='base-run')
+    return label, [judge(api, a, o, tag)['execution_id'] for o in base['outputs']], notes
+
+
+def bootstrap(diffs, n_boot=2000, seed=0):
+    """The mean of diffs with a 95% percentile range from resampling them with replacement (seeded: the same
+    diffs give the same range), as studio/core/evalstats.py's paired_bootstrap does with one file a cluster."""
+    if not diffs:
+        return None
+    rng, k = random.Random(seed), len(diffs)
+    means = sorted(sum(diffs[rng.randrange(k)] for _ in range(k)) / k for _ in range(n_boot))
+    r = lambda x: round(x, 4)   # noqa: E731
+    return {'diff': r(sum(diffs) / k), 'lo': r(means[int(0.025 * n_boot)]), 'hi': r(means[min(n_boot - 1, int(0.975 * n_boot))])}
+
+
+def compare(cur, base, label, link=None):
+    """This judgement against the baseline's, file by file (by name)."""
+    was = {f['file']: f.get('score') for f in base.get('files') or []}
+    rows = [{'file': f['file'], 'score': f['score'], 'was': was[f['file']], 'change': round(f['score'] - was[f['file']], 4)}
+            for f in cur.get('files') or [] if f.get('score') is not None and was.get(f['file']) is not None]
+    d = bootstrap([x['change'] for x in rows])
+    verdict = None
+    if d:
+        verdict = ('same' if d['lo'] == d['hi'] == 0 else 'better' if d['lo'] > 0 else 'worse' if d['hi'] < 0 else 'luck')
+    bsteps = {s['step']: s.get('score') for s in base.get('steps') or []}
+    score, was_score = cur.get('score'), base.get('score')
+    return {'label': label, 'execution_id': base.get('execution_id'), 'link': link,
+            'score': was_score, 'change': None if score is None or was_score is None else round(score - was_score, 4),
+            'steps': [{'step': s['step'], 'name': s.get('name'), 'was': bsteps.get(s['step'])} for s in cur.get('steps') or []],
+            'files_compared': len(rows), 'better': sum(x['change'] > 0 for x in rows),
+            'worse': sum(x['change'] < 0 for x in rows), 'diff': d, 'verdict': verdict,
+            'drops': sorted(rows, key=lambda x: (x['change'], x['file']))}
+
+
+# --- the step ---
+
 def fmt(x):
     return '' if x is None else f'{x:.3f}' if isinstance(x, float) else str(x)
-
-
-def summary(results, errors):
-    lines = ['### temperwork judge', '', '| Dataset | Score | Steps | Files | Lowest files |', '|---|---|---|---|---|']
-    for r in results:
-        steps = ', '.join(f'{s.get("name")} {fmt(s.get("score"))}' for s in r.get('steps') or [])
-        run = ((r.get('links') or {}).get('run') or {}).get('app')
-        name = f'[{r["dataset"]}]({run})' if run else r['dataset']
-        low = sorted(r.get('files') or [], key=lambda f: (f['score'], f['file']))[:3]
-        lowest = ', '.join(f'{f["file"]} {fmt(f["score"])}' for f in low)
-        lines.append(f'| {name} | {fmt(r.get("score"))} | {steps} | {fmt(r.get("files_count"))} | {lowest} |')
-    return '\n'.join(lines + [f'- {e}' for e in errors]) + '\n'
 
 
 def write(env, name, text):
@@ -165,35 +316,85 @@ def write(env, name, text):
             f.write(text)
 
 
+def explain(api, results, show):
+    """The judge's reasons on each dataset's lowest files and biggest drops, put on those files."""
+    for r in results:
+        b = r.get('baseline') or {}
+        b['drops'] = [x for x in b.get('drops') or [] if x['change'] < 0][:show]
+        low = sorted(r.get('files') or [], key=lambda f: (f['score'], f['file']))[:show]
+        why = reasons(api, r['execution_id'], {f['file'] for f in low} | {x['file'] for x in b['drops']}) if show else {}
+        for f in low + b['drops']:
+            if f['file'] in why:
+                f['reason'] = why[f['file']]
+
+
 def main(env=None, api=None):
     env = os.environ if env is None else env
-    a = inputs(env)
+    results, errors, judge_info = [], [], {}
+    try:
+        a = inputs(env)
+    except Failed as e:
+        a = None
+        errors.append(str(e))
+        log(f'::error::{e}')
     api = api or Api(env.get('TEMPERWORK_API_KEY', ''), env.get('TEMPERWORK_URL') or 'https://temperwork.com')
     tag = run_tag(env)
-    results, errors = [], []
     try:
+        if a is None:
+            raise Failed(errors.pop())
         if not a['judge']:
             raise Failed('judge: the judge\'s id')
-        datasets = list(a['datasets'])
+        datasets, run, named = list(a['datasets']), None, None
+        if a['baseline'] and not a['baseline'].startswith('ex-'):
+            if not a['pipeline']:
+                raise Failed('baseline: with datasets (no pipeline), a judge run id (ex-...)')
+            named = baseline_version(api, a)
         if a['pipeline']:
             if not a['input']:
                 raise Failed('input: the dataset the pipeline runs on')
-            datasets += run_pipeline(api, a, tag)
+            run = run_pipeline(api, a, tag)
+            datasets += run['outputs']
         if not datasets:
             raise Failed('datasets: what to judge (or pipeline and input)')
+        judged = []
         for d in datasets:
-            r = {'dataset': d, **scores(api, judge(api, a, d, tag))}   # the scores name only the run
+            done = judge(api, a, d, tag)
+            judged.append(done)
+            r = {'dataset': d, **scores(api, done['execution_id'])}   # the scores name only the run
             results.append(r)
             log(f'{d}: score {fmt(r.get("score"))} over {r.get("files_count")} files')
+        judge_info = {'id': a['judge'], **{k: v for k, v in judge_of(api, judged[0]['execution_id']).items() if v}}
+        if a['baseline']:
+            label, ids, notes = find_baseline(api, a, tag, run, judged, named)
+            for n in notes:
+                log(f'baseline: {n}')
+            for r, bid in zip(results, ids or [None] * len(results)):
+                if bid is None:
+                    r['baseline'] = {'label': label, 'notes': notes}
+                    continue
+                base = scores(api, bid)
+                r['baseline'] = {**compare(r, base, label, ((base.get('links') or {}).get('run') or {}).get('app')), 'notes': notes}
+                log(f'{r["dataset"]}: {fmt(r["baseline"]["change"])} against {label} ({bid})')
+        explain(api, results, a['details'])
+        if a['set_in_use'] and run:
+            api.call('POST', f'/v1/pipelines/{a["pipeline"]}/update', {'version': run['version']})
+            log(f'v{run["version"]} is now the version in use')
     except Failed as e:
         errors.append(str(e))
         log(f'::error::{e}')
     path = os.path.join(env.get('RUNNER_TEMP') or '.', f'temperwork-scores-{tag}.json')
+    data = {'judge': judge_info, 'datasets': results, 'errors': errors}
     with open(path, 'w', encoding='utf-8') as f:
-        json.dump({'datasets': results, 'errors': errors}, f, indent=1)
+        json.dump(data, f, indent=1)
     last = results[-1] if results else {}
-    write(env, 'GITHUB_OUTPUT', f'scores-file={path}\nscore={fmt(last.get("score"))}\n')
-    write(env, 'GITHUB_STEP_SUMMARY', summary(results, errors))
+    lb = last.get('baseline') or {}
+    write(env, 'GITHUB_OUTPUT', f'scores-file={path}\nscore={fmt(last.get("score"))}\n'
+                                f'baseline-score={fmt(lb.get("score"))}\nchange={fmt(lb.get("change"))}\n')
+    md = tw_report.render(data, a['details'] if a else 5)
+    write(env, 'GITHUB_STEP_SUMMARY', md)
+    if a and a['comment']:
+        log(tw_report.upsert_comment(env, a['token'], tw_report.marker(a['judge']),
+                                     lambda old: f'{tw_report.marker(a["judge"])}\n{md}'))
     return 0 if results and not errors else 1
 
 

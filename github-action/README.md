@@ -2,9 +2,11 @@
 
 Two steps. **judge** runs a pipeline (optionally saving a pipeline document
 from the repository as its next version), runs a temperwork judge on what it
-made, and reads the scores: the overall score and every file's. **check**
-walks through those scores and fails the job on a low overall score or a low
-file score, or only flags low files.
+made, and reads the scores: the overall score and every file's. Optionally it
+compares them with what you shipped (`baseline: in-use`, the pipeline's
+version in use) and writes one comment on the pull request. **check** walks
+through those scores and fails the job on a low overall score, a low file
+score or a drop from the baseline, or only flags low files.
 
 ```yaml
 - id: judge
@@ -15,14 +17,21 @@ file score, or only flags low files.
     document: pipeline.json
     input: holdout
     judge: pl-...
+    baseline: in-use                                        # compare with the version in use
+    set-in-use: ${{ github.event_name == 'push' }}          # pushes to main set it
 - uses: temperwork/examples/github-action/check@v1
   with:
     scores: ${{ steps.judge.outputs.scores-file }}
     min-score: '0.7'        # fail when the overall score is below this
     min-file-score: '0.3'   # fail when any file is below this
     flag-file-score: '0.6'  # flag files below this, without failing
+    max-drop: '0.05'        # fail when the overall score fell more than this from the baseline
+    fail-if-worse: 'true'   # fail when it is worse than the baseline beyond luck
 ```
 
-Every input and output: [Judge in CI](https://temperwork.com/docs/judge-in-ci).
-`judge.py` and `check/check.py` are the whole action: Python's standard
-library, no installs.
+The comment needs `permissions: pull-requests: write` on the job (`comment:
+'false'` on both steps for none).
+
+Every input and output: [Judge in CI](https://temperwork.com/developers/judge-in-ci).
+`judge.py`, `check/check.py` and `tw_report.py` (the comment) are the whole
+action: Python's standard library, no installs.

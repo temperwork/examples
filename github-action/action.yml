@@ -1,5 +1,5 @@
 name: temperwork judge
-description: Run a temperwork judge on datasets, or on what a pipeline makes, and read its scores; the check step (check/) passes, fails or flags on them.
+description: Run a temperwork judge on datasets, or on what a pipeline makes, read its scores, compare them with a baseline and comment on the pull request; the check step (check/) passes, fails or flags on them.
 author: temperwork
 branding:
   icon: check-circle
@@ -33,6 +33,24 @@ inputs:
   timeout-minutes:
     description: How long to wait for each run.
     default: '60'
+  baseline:
+    description: What to compare with. in-use (the pipeline's version in use, what you have shipped), a version (v3), or a judge run id (ex-...; the only one for datasets). Empty compares nothing.
+    default: ''
+  baseline-missing:
+    description: When the baseline version has no run on input judged by this judge (version), skip (say so) or run (run it and judge it, costing a run).
+    default: skip
+  set-in-use:
+    description: true makes the version this run ran the pipeline's version in use once it has been judged (for pushes to your main branch, so pull requests compare with it).
+    default: 'false'
+  comment:
+    description: On a pull request, write the scores (and the change from the baseline) in one comment, edited on every push. Needs permissions pull-requests write.
+    default: 'true'
+  details:
+    description: How many of the lowest files and biggest drops to show, each with the judge's reason.
+    default: '5'
+  github-token:
+    description: The token that writes the comment.
+    default: ${{ github.token }}
 
 outputs:
   scores-file:
@@ -41,6 +59,12 @@ outputs:
   score:
     description: The (last) dataset's overall score.
     value: ${{ steps.judge.outputs.score }}
+  baseline-score:
+    description: The (last) dataset's baseline score, when there is one.
+    value: ${{ steps.judge.outputs.baseline-score }}
+  change:
+    description: The (last) dataset's overall score minus the baseline's.
+    value: ${{ steps.judge.outputs.change }}
 
 runs:
   using: composite
@@ -58,3 +82,9 @@ runs:
         INPUT_INPUT: ${{ inputs.input }}
         INPUT_REFERENCE: ${{ inputs.reference }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_BASELINE_MISSING: ${{ inputs.baseline-missing }}
+        INPUT_SET_IN_USE: ${{ inputs.set-in-use }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_DETAILS: ${{ inputs.details }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}

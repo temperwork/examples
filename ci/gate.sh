@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The temperwork judge check for any CI that runs bash: run a pipeline on a holdout, judge its
-# output, read the judge run's scores, then fail or flag on them (https://temperwork.com/docs/judge-in-ci).
+# output, read the judge run's scores, then fail or flag on them (https://temperwork.com/developers/judge-in-ci).
 #
 #   TW_KEY=tw_... PIPELINE=pl-... JUDGE=pl-... RUN=$CI_PIPELINE_ID ./gate.sh
 #

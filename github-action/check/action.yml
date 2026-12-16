@@ -1,5 +1,5 @@
 name: temperwork check
-description: Pass, fail or flag on the scores a temperwork judge step read, by overall score and by each file's score.
+description: Pass, fail or flag on the scores a temperwork judge step read, by overall score, each file's score and the change from a baseline.
 author: temperwork
 branding:
   icon: check-circle
@@ -18,6 +18,18 @@ inputs:
   flag-file-score:
     description: Flag each file whose score is below this (0 to 1), as a warning; the job doesn't fail for it.
     default: ''
+  max-drop:
+    description: Fail when a dataset's overall score is below the baseline's by more than this (0 to 1; the judge step's baseline input).
+    default: ''
+  fail-if-worse:
+    description: true fails when a dataset is worse than the baseline beyond luck (the whole 95% range of the mean change a file below zero).
+    default: 'false'
+  comment:
+    description: On a pull request, put the verdict in the judge step's comment.
+    default: 'true'
+  github-token:
+    description: The token that writes the comment.
+    default: ${{ github.token }}
 
 outputs:
   passed:
@@ -41,3 +53,7 @@ runs:
         INPUT_MIN_SCORE: ${{ inputs.min-score }}
         INPUT_MIN_FILE_SCORE: ${{ inputs.min-file-score }}
         INPUT_FLAG_FILE_SCORE: ${{ inputs.flag-file-score }}
+        INPUT_MAX_DROP: ${{ inputs.max-drop }}
+        INPUT_FAIL_IF_WORSE: ${{ inputs.fail-if-worse }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
