@@ -40,7 +40,9 @@ DONE = ('succeeded', 'failed', 'stopped', 'interrupted', 'partial')
 
 
 class Failed(Exception):
-    pass
+    def __init__(self, msg, status=None, body=None):
+        super().__init__(msg)
+        self.status, self.body = status, body or {}
 
 
 class Api:
@@ -63,12 +65,13 @@ class Api:
                     return json.loads(r.read() or b'{}')
             except urllib.error.HTTPError as e:
                 try:
-                    msg = (json.loads(e.read() or b'{}').get('error') or {}).get('message') or e.reason
+                    got = json.loads(e.read() or b'{}')
+                    msg = (got.get('error') or {}).get('message') or e.reason
                 except ValueError:
-                    msg = e.reason
+                    got, msg = {}, e.reason
                 retry = e.code in (429, 503) and (method == 'GET' or idempotency_key) and attempt < 3
                 if not retry:
-                    raise Failed(f'{method} {path}: {e.code} {msg}') from None
+                    raise Failed(f'{method} {path}: {e.code} {msg}', e.code, got) from None
                 time.sleep(float(e.headers.get('Retry-After') or 2 ** attempt))
         raise Failed(f'{method} {path}: gave up')
 
@@ -94,12 +97,16 @@ def inputs(env):
         show = max(0, min(int(get('DETAILS', '5')), 50))
     except ValueError:
         raise Failed('details: a whole number of files') from None
+    seed = get('SEED')
+    if seed and not (seed.isdigit() and int(seed) < 2 ** 32):
+        raise Failed(f'seed: a whole number from 0 to {2 ** 32 - 1}, not {seed!r}')
     return {'judge': get('JUDGE'), 'datasets': [d for d in re.split(r'[\s,]+', get('DATASETS')) if d],
             'pipeline': get('PIPELINE'), 'document': get('DOCUMENT'), 'input': get('INPUT'),
             'reference': get('REFERENCE'), 'timeout': int(float(get('TIMEOUT_MINUTES', '60')) * 60),
             'baseline': get('BASELINE'), 'baseline_missing': missing,
             'set_in_use': tw_report.env_flag(env, 'SET_IN_USE', 'false'),
-            'comment': tw_report.env_flag(env, 'COMMENT', 'true'), 'token': get('GITHUB_TOKEN'), 'details': show}
+            'comment': tw_report.env_flag(env, 'COMMENT', 'true'), 'token': get('GITHUB_TOKEN'), 'details': show,
+            'seed': int(seed) if seed else None, 'validate': tw_report.env_flag(env, 'VALIDATE', 'true')}
 
 
 def run_tag(env):
@@ -138,16 +145,59 @@ def finished(api, rec, what, timeout):
     return done
 
 
-def run_pipeline(api, a, tag, version=None, suffix='', key='run'):
-    """-> the finished run: its execution_id, version and outputs."""
+def read_document(path):
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def run_body(a, tag, suffix=''):
+    """The pipeline run's body, as validated and as started; its document unsaved unless set-in-use saves it."""
     body = {'pipeline_id': a['pipeline'], 'data': {'input': a['input'], 'output': f'{a["input"]}-{tag}{suffix}'[:120]}}
+    if a['seed'] is not None:
+        body['run'] = {'seed': a['seed']}
+    return body
+
+
+def validate(api, a, tag):
+    """Every check the runs would make, before any starts (POST /v1/executions/validate): the pipeline (or its
+    document), its input, models, keys and credits, and the judge on what it will make. Fails with every
+    problem at once, so nothing is run and paid for only for the judge to be refused."""
+    body = {**run_body(a, tag), 'judges': [{'judge_id': a['judge'], **({'reference': a['reference']} if a['reference'] else {})}]}
+    if a['document']:
+        body['document'] = read_document(a['document'])
+    try:
+        got = api.call('POST', '/v1/executions/validate', body)
+    except Failed as e:   # 412 not_enabled, 402, 404 or 400: every problem in the error
+        err = e.body.get('error') or {}
+        if not err.get('problems'):
+            raise
+        for p in err['problems']:
+            where = ' '.join(x for x in (p.get('type'), p.get('id'), f'step "{p["step"]}"' if p.get('step') else '') if x)
+            log(f'::error title=temperwork validate ({p.get("code")})::{where}: {p.get("message")}')
+        raise Failed(f'validation: {e.status} {err.get("code")}: '
+                     + ' '.join(f'[{p.get("type")} {p.get("id") or ""}{" / " + p["step"] if p.get("step") else ""}] '
+                                f'{p.get("message")}' for p in err['problems'])) from None
+    for w in got.get('warnings') or []:
+        log(f'::warning title=temperwork judge::{w}')
+    log(f'validated: makes {", ".join(got.get("outputs") or [])}'
+        + (f', about {got["credits"]["credits"]} credits' if (got.get('credits') or {}).get('credits') is not None else ''))
+    return got
+
+
+def run_pipeline(api, a, tag, version=None, suffix='', key='run'):
+    """-> the finished run: its execution_id, version, outputs and whether it ran the document unsaved."""
+    body = run_body(a, tag, suffix)
+    unsaved = False
     if version is not None:
         body['version'] = version
-    elif a['document']:
+    elif a['document'] and a['set_in_use']:   # what main ships: saved as the next version, made the one in use after
         body['version'] = save_document(api, a['pipeline'], a['document'])
+    elif a['document']:   # a pull request's: run as it is, no version saved
+        body['document'], unsaved = read_document(a['document']), True
     rec = api.call('POST', '/v1/executions', body, idempotency_key=f'{tag}-{key}')
     done = finished(api, rec, f'pipeline run on {a["input"]}', a['timeout'])
-    return {**done, 'version': done.get('version', body.get('version')), 'outputs': list(done.get('outputs') or [])}
+    return {**done, 'version': done.get('version', body.get('version')), 'outputs': list(done.get('outputs') or []),
+            'unsaved': unsaved}
 
 
 def judge(api, a, dataset, tag):
@@ -215,6 +265,15 @@ def baseline_version(api, a):
 
 
 def judged_runs(api, a, version, exclude, n, judge_version):
+    """(A run with this run's seed first, when it has one: the same randomness, so only the settings differ.)"""
+    if a.get('seed') is not None:
+        got = _judged_runs(api, a, version, exclude, n, judge_version, a['seed'])
+        if got[1]:
+            return got
+    return _judged_runs(api, a, version, exclude, n, judge_version, None)
+
+
+def _judged_runs(api, a, version, exclude, n, judge_version, seed):
     """The newest succeeded run of this version on the same input whose every output this judge's version
     has judged: -> (that run, [its judge run per output]). Else the newest judged by any version of the judge,
     else (the newest run with as many outputs, None), else (None, None)."""
@@ -224,7 +283,10 @@ def judged_runs(api, a, version, exclude, n, judge_version):
     for w in got:
         if w['execution_id'] in exclude or w.get('parent_id') or w.get('status') != 'succeeded':
             continue
-        outs = api.call('GET', f'/v1/executions/{urllib.parse.quote(w["execution_id"])}').get('outputs') or []
+        rec = api.call('GET', f'/v1/executions/{urllib.parse.quote(w["execution_id"])}')
+        if seed is not None and (rec.get('run') or {}).get('seed') != seed:
+            continue
+        outs = rec.get('outputs') or []
         if len(outs) != n:
             continue
         fallback = fallback or {**w, 'outputs': outs}
@@ -252,7 +314,7 @@ def find_baseline(api, a, tag, run, judged, named):
     if named is None:
         return f'run {a["baseline"]}', [a['baseline']] * n, notes
     version, label = named
-    if version == run.get('version'):
+    if not run.get('unsaved') and version == run.get('version'):
         notes.append(f'This run has the same settings as {label}: the baseline is an earlier run of them.')
     exclude = {run['execution_id'], *(j['execution_id'] for j in judged)}
     jv = judged[0].get('version') if judged else None
@@ -352,6 +414,8 @@ def main(env=None, api=None):
         if a['pipeline']:
             if not a['input']:
                 raise Failed('input: the dataset the pipeline runs on')
+            if a['validate']:
+                validate(api, a, tag)
             run = run_pipeline(api, a, tag)
             datasets += run['outputs']
         if not datasets:

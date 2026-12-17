@@ -7,7 +7,7 @@ branding:
 
 inputs:
   api-key:
-    description: A temperwork API key with the write scope (Account page, API keys). Keep it in a secret.
+    description: A temperwork API key (Account page, API keys) with the run scope, or write for set-in-use. Keep it in a secret.
     required: true
   url:
     description: The studio.
@@ -22,7 +22,7 @@ inputs:
     description: A pipeline to run first, on input; its outputs are judged.
     default: ''
   document:
-    description: A pipeline document (JSON, as exported) in the repository, saved as the pipeline's next version before it runs, unless its settings are the latest version's.
+    description: A pipeline document (JSON, as exported) in the repository, run as it is without saving a version; with set-in-use, saved as the pipeline's next version (unless its settings are the latest's) and made the version in use.
     default: ''
   input:
     description: The dataset the pipeline runs on.
@@ -51,6 +51,12 @@ inputs:
   github-token:
     description: The token that writes the comment.
     default: ${{ github.token }}
+  seed:
+    description: A seed for every step whose own seed is empty, so this run and its baseline draw the same randomness and differ only by their settings (the baseline is then a run with the same seed when there is one).
+    default: ''
+  validate:
+    description: Check everything the runs need (pipeline or document, input, models, keys, the judge, credits) before starting any, and fail with every problem at once.
+    default: 'true'
 
 outputs:
   scores-file:
@@ -88,3 +94,5 @@ runs:
         INPUT_COMMENT: ${{ inputs.comment }}
         INPUT_DETAILS: ${{ inputs.details }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_SEED: ${{ inputs.seed }}
+        INPUT_VALIDATE: ${{ inputs.validate }}

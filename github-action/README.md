@@ -1,8 +1,9 @@
 # temperwork judge (GitHub Action)
 
-Two steps. **judge** runs a pipeline (optionally saving a pipeline document
-from the repository as its next version), runs a temperwork judge on what it
-made, and reads the scores: the overall score and every file's. Optionally it
+Two steps. **judge** checks everything first (pipeline, input, models, the
+judge's keys, credits), runs a pipeline (or a pipeline document from the
+repository, unsaved), runs a temperwork judge on what it made, and reads the
+scores: the overall score and every file's. Optionally it
 compares them with what you shipped (`baseline: in-use`, the pipeline's
 version in use) and writes one comment on the pull request. **check** walks
 through those scores and fails the job on a low overall score, a low file
@@ -18,7 +19,8 @@ score or a drop from the baseline, or only flags low files.
     input: holdout
     judge: pl-...
     baseline: in-use                                        # compare with the version in use
-    set-in-use: ${{ github.event_name == 'push' }}          # pushes to main set it
+    set-in-use: ${{ github.event_name == 'push' }}          # pushes to main save it and set it
+    seed: '1234'                                            # the same randomness as the baseline
 - uses: temperwork/examples/github-action/check@v1
   with:
     scores: ${{ steps.judge.outputs.scores-file }}
@@ -29,7 +31,9 @@ score or a drop from the baseline, or only flags low files.
     fail-if-worse: 'true'   # fail when it is worse than the baseline beyond luck
 ```
 
-The comment needs `permissions: pull-requests: write` on the job (`comment:
+Pull requests need only a key with the **run** scope (Account, API keys:
+read and run); `set-in-use` saves a version, so it needs **write**. The
+comment needs `permissions: pull-requests: write` on the job (`comment:
 'false'` on both steps for none).
 
 Every input and output: [Judge in CI](https://temperwork.com/developers/judge-in-ci).
