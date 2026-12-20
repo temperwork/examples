@@ -68,8 +68,9 @@ while CUR=$(jq -r '.next_cursor // empty' "$TMP/scores.json") && [ -n "$CUR" ]; 
   jq -s '.[0] + {files: (.[0].files + .[1].files), next_cursor: .[1].next_cursor}' "$TMP/scores.json" "$TMP/page.json" > "$TMP/all.json"
   mv "$TMP/all.json" "$TMP/scores.json"
 done
-jq -r '.steps[]? | "step \(.name): \(.score)"' "$TMP/scores.json"
+jq -r '.steps[]? | "step \(.name): \(.score // "not scored")"' "$TMP/scores.json"
 echo "score $(jq -r .score "$TMP/scores.json") over $(jq -r .files_count "$TMP/scores.json") files"
+echo "results: ${TW_URL:-https://temperwork.com}/app/execution/$JX"
 jq -r --arg flag "${FLAG_FILE_SCORE:-}" \
   '.files[] | select($flag != "" and .score < ($flag | tonumber)) | "flagged: \(.file) \(.score)"' "$TMP/scores.json"
 FAILS=$(jq -r --arg min "${MIN_SCORE:-}" --arg minf "${MIN_FILE_SCORE:-}" '
