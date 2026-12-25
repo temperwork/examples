@@ -1,0 +1,14 @@
+{
+  "kind": "pipeline",
+  "schema": 3,
+  "name": "Prompt eval example: support replies",
+  "settings": {
+    "steps": [
+      {
+        "key": "reply",
+        "name": "Reply",
+        "settings": {"model": "nova-2-lite", "prompt": "", "max_tokens": 1024, "temperature": 0}
+      }
+    ]
+  }
+}

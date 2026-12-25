@@ -1,0 +1,83 @@
+# Evaluates the prompt in prompt-eval/prompt.md with temperwork, and passes or
+# fails on the scores. Three ways in:
+#
+# - a pull request that changes the prompt: judged, compared with the prompt on
+#   main, with the scores in a comment
+# - a push to main: judged, then kept as the version pull requests compare with
+# - Actions > Prompt eval > Run workflow: type any prompt and see its scores
+name: Prompt eval
+
+on:
+  pull_request:
+    paths: ['prompt-eval/**', '.github/workflows/prompt-eval.yml']
+  push:
+    branches: [main]
+    paths: ['prompt-eval/**', '.github/workflows/prompt-eval.yml']
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: The prompt to evaluate (empty for the one in prompt-eval/prompt.md)
+        default: ''
+
+permissions:
+  contents: read
+  pull-requests: write   # for the comment
+
+jobs:
+  eval:
+    # GitHub gives pull requests from forks no secrets, so there is no key to run with.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The prompt goes into the pipeline: the model that answers, and its settings.
+      - name: Put the prompt in the pipeline
+        env:
+          TYPED_PROMPT: ${{ inputs.prompt }}
+        run: |
+          if [ -n "$TYPED_PROMPT" ]; then printf '%s\n' "$TYPED_PROMPT" > prompt-eval/prompt.md; fi
+          jq --rawfile prompt prompt-eval/prompt.md '.settings.steps[0].settings.prompt = $prompt' \
+            prompt-eval/pipeline.json > pipeline-with-prompt.json
+
+      # The first run makes the test questions, pipeline and judge in your temperwork. With your own
+      # already there, leave this step out and write their ids below.
+      - name: Find or make the questions, pipeline and judge
+        id: setup
+        run: python3 prompt-eval/setup.py pipeline-with-prompt.json
+        env:
+          TEMPERWORK_API_KEY: ${{ secrets.TEMPERWORK_API_KEY }}
+
+      # Answers every question with the prompt, judges the answers and returns the scores.
+      - name: Run the prompt and judge its replies
+        id: judge
+        uses: temperwork/examples/github-action@v1
+        with:
+          api-key: ${{ secrets.TEMPERWORK_API_KEY }}
+          pipeline: ${{ steps.setup.outputs.pipeline }}
+          document: pipeline-with-prompt.json
+          input: ${{ steps.setup.outputs.input }}
+          judge: ${{ steps.setup.outputs.judge }}
+          baseline: ${{ github.event_name != 'push' && 'in-use' || '' }}   # the prompt on main
+          baseline-missing: run
+          set-in-use: ${{ github.event_name == 'push' }}
+
+      - name: Show what came back
+        env:
+          SCORE: ${{ steps.judge.outputs.score }}
+          BASELINE: ${{ steps.judge.outputs.baseline-score }}
+          CHANGE: ${{ steps.judge.outputs.change }}
+          SCORES_FILE: ${{ steps.judge.outputs.scores-file }}
+        run: |
+          echo "score $SCORE, on main ${BASELINE:-none yet}, change ${CHANGE:-none}"
+          jq -r '.datasets[].files[] | "\(.score)  \(.file)  \(.reason // "")"' "$SCORES_FILE"
+
+      # Passes or fails the build on those scores.
+      - name: Check the scores
+        uses: temperwork/examples/github-action/check@v1
+        with:
+          scores: ${{ steps.judge.outputs.scores-file }}
+          min-score: '0.8'
+          min-file-score: '0.5'
+          max-drop: '0.1'
