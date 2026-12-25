@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The prompt goes into the pipeline: the model that answers, and its settings.
       - name: Put the prompt in the pipeline
@@ -73,11 +73,12 @@ jobs:
           echo "score $SCORE, on main ${BASELINE:-none yet}, change ${CHANGE:-none}"
           jq -r '.datasets[].files[] | "\(.score)  \(.file)  \(.reason // "")"' "$SCORES_FILE"
 
-      # Passes or fails the build on those scores.
+      # Passes or fails the build on those scores. A reply's score is the mean of the judge's steps it got
+      # to, so one failed step puts it below 0.9.
       - name: Check the scores
         uses: temperwork/examples/github-action/check@v1
         with:
           scores: ${{ steps.judge.outputs.scores-file }}
-          min-score: '0.8'
-          min-file-score: '0.5'
-          max-drop: '0.1'
+          min-score: '0.95'
+          min-file-score: '0.9'
+          max-drop: '0.05'
