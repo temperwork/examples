@@ -237,7 +237,13 @@ def reasons(api, eid, names):
     except Failed as e:
         log(f'::warning title=temperwork judge::no reasons for {eid}: {e}')
         return {}
-    return {f['file']: f.get('reason') or '' for f in got.get('files') or []}
+    return {f['file']: why(f) for f in got.get('files') or []}
+
+
+def why(f):
+    """A file's reason: the steps it failed, else every step's. The comment shows only its start."""
+    failed = [f'{s.get("name")}: {s.get("reason")}' for s in f.get('steps') or [] if s.get('passed') is False]
+    return ' · '.join(failed) or f.get('reason') or ''
 
 
 # --- the baseline ---
@@ -384,10 +390,10 @@ def explain(api, results, show):
         b = r.get('baseline') or {}
         b['drops'] = [x for x in b.get('drops') or [] if x['change'] < 0][:show]
         low = sorted(r.get('files') or [], key=lambda f: (f['score'], f['file']))[:show]
-        why = reasons(api, r['execution_id'], {f['file'] for f in low} | {x['file'] for x in b['drops']}) if show else {}
+        said = reasons(api, r['execution_id'], {f['file'] for f in low} | {x['file'] for x in b['drops']}) if show else {}
         for f in low + b['drops']:
-            if f['file'] in why:
-                f['reason'] = why[f['file']]
+            if f['file'] in said:
+                f['reason'] = said[f['file']]
 
 
 def main(env=None, api=None):
