@@ -9,10 +9,10 @@ name: Prompt eval
 
 on:
   pull_request:
-    paths: ['prompt-eval/**', '.github/workflows/prompt-eval.yml']
+    paths: ['prompt-eval/**', '!prompt-eval/README.md', '.github/workflows/prompt-eval.yml']
   push:
     branches: [main]
-    paths: ['prompt-eval/**', '.github/workflows/prompt-eval.yml']
+    paths: ['prompt-eval/**', '!prompt-eval/README.md', '.github/workflows/prompt-eval.yml']
   workflow_dispatch:
     inputs:
       prompt:

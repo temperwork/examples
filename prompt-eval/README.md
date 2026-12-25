@@ -33,7 +33,7 @@ prompt.md ──> temperwork action ──> scores ──> check: pass or fail
 4. Change `prompt.md` in a pull request and read the comment. Or type a prompt
    in Actions > Prompt eval > Run workflow.
 
-A run costs about 5 credits, and needs 30 free: each run holds 30 until it
+A run costs about 8 credits, and needs 30 free: each run holds 30 until it
 is done.
 
 Pull requests from forks are skipped: GitHub gives them no secrets.
