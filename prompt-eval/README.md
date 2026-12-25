@@ -2,7 +2,7 @@
 
 A support bot's prompt lives in [`prompt.md`](prompt.md). When a pull request
 changes it, [a workflow](../.github/workflows/prompt-eval.yml) passes the new
-prompt to the [temperwork action](../github-action), which answers eight
+prompt to the [temperwork action](../github-action), which answers twelve
 customer questions with it, judges the answers and returns the scores. The
 build passes or fails on them, and the pull request gets a comment with the
 scores against the prompt on main.
@@ -18,7 +18,7 @@ prompt.md ──> temperwork action ──> scores ──> check: pass or fail
 | [`prompt.md`](prompt.md) | the prompt being tested |
 | [`questions/`](questions) | what customers ask, one file each |
 | [`pipeline.json`](pipeline.json) | the model that answers, and its settings |
-| [`judge.json`](judge.json) | what a good answer is: follows the policy, stays on topic, answers the customer |
+| [`judge.json`](judge.json) | what a good answer is: three automated checks (no card numbers, no leaked instructions, short), then a model checks that it stays the assistant, stays on topic, follows the policy and answers the customer |
 | [`setup.py`](setup.py) | puts the questions, pipeline and judge in your temperwork the first time |
 | [`prompt-eval.yml`](../.github/workflows/prompt-eval.yml) | the workflow |
 
