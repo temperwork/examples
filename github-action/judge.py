@@ -152,7 +152,7 @@ def read_document(path):
 
 def run_body(a, tag, suffix=''):
     """The pipeline run's body, as validated and as started; its document unsaved unless set-in-use saves it."""
-    body = {'pipeline_id': a['pipeline'], 'data': {'input': a['input'], 'output': f'{a["input"]}-{tag}{suffix}'[:120]}}
+    body = {'pipeline_id': a['pipeline'], 'data': {'input': a['input'], 'output': f'{a["input"]}-{tag}{suffix}'[:90]}}
     if a['seed'] is not None:
         body['run'] = {'seed': a['seed']}
     return body

@@ -10,7 +10,7 @@
 set -euo pipefail
 API=${TW_URL:-https://temperwork.com}/v1
 INPUT=${INPUT:-holdout}
-OUT=$INPUT-$RUN       # the pipeline run's output dataset
+OUT=$INPUT-$RUN       # the pipeline run's output name: it writes $OUT-<its tag>, read from the run below
 TMP=$(mktemp -d)
 
 # call METHOD PATH [BODY] [IDEMPOTENCY-KEY]: prints the answer's JSON. A 429, a 503 or a dropped
@@ -52,8 +52,10 @@ wait_for() {
 }
 
 # 1. run the pipeline on the holdout
-EX=$(call POST /executions "$(jq -nc --arg p "$PIPELINE" --arg i "$INPUT" --arg o "$OUT" \
-  '{pipeline_id: $p, data: {input: $i, output: $o}}')" "run-$RUN" | jq -r .execution_id)
+RUN_REC=$(call POST /executions "$(jq -nc --arg p "$PIPELINE" --arg i "$INPUT" --arg o "$OUT" \
+  '{pipeline_id: $p, data: {input: $i, output: $o}}')" "run-$RUN")
+EX=$(echo "$RUN_REC" | jq -r .execution_id)
+OUT=$(echo "$RUN_REC" | jq -r '.outputs[-1]')   # each run writes a dataset of its own
 wait_for "$EX"
 
 # 2. judge what it made
