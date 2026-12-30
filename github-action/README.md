@@ -31,6 +31,11 @@ score or a drop from the baseline, or only flags low files.
     fail-if-worse: 'true'   # fail when it is worse than the baseline beyond luck
 ```
 
+Several judges on one pull request: one judge step and one check step each,
+in one job or several. Steps that ask for the same pipeline run share it, so it
+runs once, and each judge has its own comment. Put `set-in-use` on the last
+judge only, or the later ones compare the new version with itself.
+
 Pull requests need only a key with the **run** scope (Account, API keys:
 read and run); `set-in-use` saves a version, so it needs **write**. The
 comment needs `permissions: pull-requests: write` on the job (`comment:

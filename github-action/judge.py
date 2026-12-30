@@ -23,6 +23,7 @@ TEMPERWORK_API_KEY. The standard library only: every GitHub runner has Python 3.
 Any other CI makes the same calls (the Judge in CI guide shows them with curl).
 """
 
+import hashlib
 import json
 import os
 import random
@@ -32,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tw_report  # noqa: E402
@@ -69,7 +71,9 @@ class Api:
                     msg = (got.get('error') or {}).get('message') or e.reason
                 except ValueError:
                     got, msg = {}, e.reason
-                retry = e.code in (429, 503) and (method == 'GET' or idempotency_key) and attempt < 3
+                # A 409 'still being answered': another job of this workflow run is starting the same run.
+                again = e.code in (429, 503) or (e.code == 409 and 'still being answered' in msg)
+                retry = again and (method == 'GET' or idempotency_key) and attempt < 3
                 if not retry:
                     raise Failed(f'{method} {path}: {e.code} {msg}', e.code, got) from None
                 time.sleep(float(e.headers.get('Retry-After') or 2 ** attempt))
@@ -110,10 +114,15 @@ def inputs(env):
 
 
 def run_tag(env):
-    """One per workflow run and attempt: the start of each Idempotency-Key and the output's name, so a
-    re-run job never starts a run twice."""
+    """One per workflow run and attempt: the start of each Idempotency-Key and the output's name. A digest
+    of the request follows it (digest), so several judges in one workflow run each start their own judge run,
+    and share the pipeline's when they ask for the same one."""
     repo = re.sub(r'[^A-Za-z0-9_.-]', '-', env.get('GITHUB_REPOSITORY', 'local'))
     return f'gh-{repo}-{env.get("GITHUB_RUN_ID", "0")}-{env.get("GITHUB_RUN_ATTEMPT", "1")}'
+
+
+def digest(what):
+    return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:8]
 
 
 def log(msg):
@@ -150,21 +159,22 @@ def read_document(path):
         return json.load(f)
 
 
-def run_body(a, tag, suffix=''):
-    """The pipeline run's body, as validated and as started; its document unsaved unless set-in-use saves it."""
-    body = {'pipeline_id': a['pipeline'], 'data': {'input': a['input'], 'output': f'{a["input"]}-{tag}{suffix}'[:90]}}
+def run_body(a, tag, suffix='', **settings):
+    """The pipeline run's body, as validated and as started; settings: the version or the document it runs.
+    The output's name ends in the request's digest: two pipelines on one input never share an output."""
+    body = {'pipeline_id': a['pipeline'], **settings}
     if a['seed'] is not None:
         body['run'] = {'seed': a['seed']}
-    return body
+    name = f'{a["input"]}-{tag}{suffix}'
+    return {**body, 'data': {'input': a['input'], 'output': f'{name[:81]}-{digest([name, body])}'}}
 
 
 def validate(api, a, tag):
     """Every check the runs would make, before any starts (POST /v1/executions/validate): the pipeline (or its
     document), its input, models, keys and credits, and the judge on what it will make. Fails with every
     problem at once, so nothing is run and paid for only for the judge to be refused."""
-    body = {**run_body(a, tag), 'judges': [{'judge_id': a['judge'], **({'reference': a['reference']} if a['reference'] else {})}]}
-    if a['document']:
-        body['document'] = read_document(a['document'])
+    settings = {'document': read_document(a['document'])} if a['document'] else {}
+    body = {**run_body(a, tag, **settings), 'judges': [{'judge_id': a['judge'], **({'reference': a['reference']} if a['reference'] else {})}]}
     try:
         got = api.call('POST', '/v1/executions/validate', body)
     except Failed as e:   # 412 not_enabled, 402, 404 or 400: every problem in the error
@@ -186,15 +196,15 @@ def validate(api, a, tag):
 
 def run_pipeline(api, a, tag, version=None, suffix='', key='run'):
     """-> the finished run: its execution_id, version, outputs and whether it ran the document unsaved."""
-    body = run_body(a, tag, suffix)
-    unsaved = False
+    settings, unsaved = {}, False
     if version is not None:
-        body['version'] = version
+        settings['version'] = version
     elif a['document'] and a['set_in_use']:   # what main ships: saved as the next version, made the one in use after
-        body['version'] = save_document(api, a['pipeline'], a['document'])
+        settings['version'] = save_document(api, a['pipeline'], a['document'])
     elif a['document']:   # a pull request's: run as it is, no version saved
-        body['document'], unsaved = read_document(a['document']), True
-    rec = api.call('POST', '/v1/executions', body, idempotency_key=f'{tag}-{key}')
+        settings['document'], unsaved = read_document(a['document']), True
+    body = run_body(a, tag, suffix, **settings)
+    rec = api.call('POST', '/v1/executions', body, idempotency_key=f'{tag}-{key}-{digest(body)}')
     done = finished(api, rec, f'pipeline run on {a["input"]}', a['timeout'])
     return {**done, 'version': done.get('version', body.get('version')), 'outputs': list(done.get('outputs') or []),
             'unsaved': unsaved}
@@ -203,8 +213,8 @@ def run_pipeline(api, a, tag, version=None, suffix='', key='run'):
 def judge(api, a, dataset, tag):
     """-> the finished judge run."""
     data = {'input': dataset, **({'reference': a['reference']} if a['reference'] else {})}
-    rec = api.call('POST', '/v1/executions', {'type': 'judge', 'pipeline_id': a['judge'], 'data': data},
-                   idempotency_key=f'{tag}-judge-{dataset}')
+    body = {'type': 'judge', 'pipeline_id': a['judge'], 'data': data}
+    rec = api.call('POST', '/v1/executions', body, idempotency_key=f'{tag}-judge-{digest(body)}')
     return finished(api, rec, f'judge run on {dataset}', a['timeout'])
 
 
@@ -452,7 +462,8 @@ def main(env=None, api=None):
     except Failed as e:
         errors.append(str(e))
         log(f'::error::{e}')
-    path = os.path.join(env.get('RUNNER_TEMP') or '.', f'temperwork-scores-{tag}.json')
+    # A file of its own for each judge step: a check reads its judge's scores, whichever ran last.
+    path = os.path.join(env.get('RUNNER_TEMP') or '.', f'temperwork-scores-{tag}-{uuid.uuid4().hex[:8]}.json')
     data = {'judge': judge_info, 'datasets': results, 'errors': errors}
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=1)
