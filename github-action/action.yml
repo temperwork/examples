@@ -7,7 +7,7 @@ branding:
 
 inputs:
   api-key:
-    description: A temperwork API key (Account page, API keys) with the run scope, or write for set-in-use. Keep it in a secret.
+    description: A temperwork API key (Organization page, API keys) with the run scope, or write for set-in-use and s3:// folders. Keep it in a secret.
     required: true
   url:
     description: The studio.
@@ -16,7 +16,7 @@ inputs:
     description: The judge's id (pl-...).
     required: true
   datasets:
-    description: Datasets to judge, one per line or comma-separated. Or leave empty and give pipeline and input.
+    description: Datasets to judge, one per line or comma-separated. Or leave empty and give pipeline and input. A folder in the bucket of an environment of your own (s3://bucket/folder/) is added as a dataset first, listed with the job's own AWS access; its files stay there. That needs a key with the write scope.
     default: ''
   pipeline:
     description: A pipeline to run first, on input; its outputs are judged.
@@ -28,7 +28,10 @@ inputs:
     description: The dataset the pipeline runs on.
     default: ''
   reference:
-    description: A reference dataset, for judges whose steps take one.
+    description: A reference dataset, for judges whose steps take one. Or a folder, s3://bucket/folder/, as for datasets.
+    default: ''
+  environment:
+    description: The id of the environment an s3:// folder is in. Empty finds it by its bucket.
     default: ''
   timeout-minutes:
     description: How long to wait for each run.
@@ -87,6 +90,7 @@ runs:
         INPUT_DOCUMENT: ${{ inputs.document }}
         INPUT_INPUT: ${{ inputs.input }}
         INPUT_REFERENCE: ${{ inputs.reference }}
+        INPUT_ENVIRONMENT: ${{ inputs.environment }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_BASELINE_MISSING: ${{ inputs.baseline-missing }}

@@ -13,6 +13,11 @@ overall score and each judge step's, the mean change a file with a 95% range
 (a paired bootstrap over files, as the studio's Compare does), and the files
 that dropped most.
 
+A dataset (or the reference) can be a folder in the bucket of an environment of
+your own, s3://bucket/folder/: it lists the folder with the job's own AWS access
+(the aws command), sends temperwork the file names, never the files, and judges
+it there.
+
 It writes all of it to a JSON file (the output scores-file), the job summary
 and, on a pull request, one comment it edits on every push. It decides
 nothing: the check step (check/action.yml) passes, fails or flags on them. It
@@ -28,6 +33,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -110,7 +116,7 @@ def inputs(env):
             'baseline': get('BASELINE'), 'baseline_missing': missing,
             'set_in_use': tw_report.env_flag(env, 'SET_IN_USE', 'false'),
             'comment': tw_report.env_flag(env, 'COMMENT', 'true'), 'token': get('GITHUB_TOKEN'), 'details': show,
-            'seed': int(seed) if seed else None, 'validate': tw_report.env_flag(env, 'VALIDATE', 'true')}
+            'environment': get('ENVIRONMENT'), 'seed': int(seed) if seed else None, 'validate': tw_report.env_flag(env, 'VALIDATE', 'true')}
 
 
 def run_tag(env):
@@ -208,6 +214,60 @@ def run_pipeline(api, a, tag, version=None, suffix='', key='run'):
     done = finished(api, rec, f'pipeline run on {a["input"]}', a['timeout'])
     return {**done, 'version': done.get('version', body.get('version')), 'outputs': list(done.get('outputs') or []),
             'unsaved': unsaved}
+
+
+def is_folder(name):
+    return name.startswith('s3://')
+
+
+def s3_names(location, run=subprocess.run):
+    """The names of the files directly in an S3 folder, listed with the job's own AWS access. Empty files are
+    left out, as the judge worker leaves them."""
+    bucket, _, prefix = location[len('s3://'):].partition('/')
+    prefix = prefix.strip('/') + '/'
+    if not bucket or prefix == '/':
+        raise Failed(f'{location}: a folder is s3://bucket/folder/')
+    cmd = ['aws', 's3api', 'list-objects-v2', '--bucket', bucket, '--prefix', prefix, '--delimiter', '/',
+           '--query', 'Contents[].[Key,Size]', '--output', 'json']
+    try:
+        got = run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise Failed(f'{location}: listing it needs the aws command on the runner') from None
+    if got.returncode:
+        raise Failed(f'{location}: the job could not list it: {(got.stderr or "").strip()[-500:]}')
+    names = [k[len(prefix):] for k, size in json.loads(got.stdout.strip() or 'null') or [] if size]
+    if not names:
+        raise Failed(f'{location} has no files directly in it')
+    return names
+
+
+def folder_dataset(location):
+    """The folder's dataset name: the same for the same folder, so a re-run job or a second judge uses the same one."""
+    parts = [p for p in location[len('s3://'):].split('/') if p]
+    last = re.sub(r'[^A-Za-z0-9_.-]+', '-', parts[-1]).strip('-_.')[:60] or 'folder'
+    return f'{last}-{digest("/".join(parts))}'
+
+
+def judge_modality(api, a):
+    """What the judge judges (images, text...): the kind of files its datasets hold."""
+    rec = api.call('GET', f'/v1/pipelines/{urllib.parse.quote(a["judge"])}')
+    v = api.call('GET', f'/v1/pipelines/{urllib.parse.quote(a["judge"])}/versions/{rec.get("version") or rec["latest_version"]}')
+    return (v.get('settings') or {}).get('modality') or 'images'
+
+
+def add_folders(api, a, names, lister=s3_names):
+    """names with each S3 folder among them added as a dataset (or its file names replaced): -> dataset names."""
+    out, modality = [], None
+    for n in names:
+        if is_folder(n):
+            files, modality = lister(n), modality or judge_modality(api, a)
+            got = api.call('POST', '/v1/datasets', {
+                'name': folder_dataset(n), 'location': n, 'files': files, 'modality': modality,
+                **({'environment': a['environment']} if a['environment'] else {})})
+            log(f'{n}: dataset {got["name"]}, {got["file_count"]} of its {len(files)} files are {modality}')
+            n = got['name']
+        out.append(n)
+    return out
 
 
 def judge(api, a, dataset, tag):
@@ -422,11 +482,14 @@ def main(env=None, api=None):
             raise Failed(errors.pop())
         if not a['judge']:
             raise Failed('judge: the judge\'s id')
-        datasets, run, named = list(a['datasets']), None, None
+        run, named = None, None
         if a['baseline'] and not a['baseline'].startswith('ex-'):
             if not a['pipeline']:
                 raise Failed('baseline: with datasets (no pipeline), a judge run id (ex-...)')
             named = baseline_version(api, a)
+        datasets = add_folders(api, a, a['datasets'])
+        if is_folder(a['reference']):
+            a['reference'] = add_folders(api, a, [a['reference']])[0]
         if a['pipeline']:
             if not a['input']:
                 raise Failed('input: the dataset the pipeline runs on')
